@@ -1,0 +1,157 @@
+From 32bcd6b89ca762cdee5035a6635b4d0861ebc73f Mon Sep 17 00:00:00 2001
+From: person <person@unavailable.work>
+Date: Tue, 29 Dec 2026 12:32:01 -0500
+Subject: [PATCH] Improve encoder scheduling and low-latency frame delivery
+
+---
+ src/h264vaapiencoder.cpp |  2 ++
+ src/pipewireproduce.cpp  | 71 +++++++++++++++++++++++++++++-----------
+ 2 files changed, 53 insertions(+), 20 deletions(-)
+
+diff --git a/src/h264vaapiencoder.cpp b/src/h264vaapiencoder.cpp
+index ca4a902..9aa6985 100644
+--- a/src/h264vaapiencoder.cpp
++++ b/src/h264vaapiencoder.cpp
+@@ -187,6 +187,8 @@ AVDictionary *H264VAAPIEncoder::buildEncodingOptions()
+     if (m_encodingPreference == PipeWireBaseEncodedStream::EncodingPreference::Speed) {
+         // a depth of >1 can leave a pending frame queued indefinitely.
+         av_dict_set_int(&options, "async_depth", 1, 0);
++        // Select fastest hardware VCN encode preset (higher = faster in FFmpeg h264_vaapi).
++        av_dict_set_int(&options, "quality", 2, 0);
+     }
+ 
+     // Disable motion estimation, not great while dragging windows but speeds up encoding by an order of magnitude
+diff --git a/src/pipewireproduce.cpp b/src/pipewireproduce.cpp
+index 1b10528..9df554b 100644
+--- a/src/pipewireproduce.cpp
++++ b/src/pipewireproduce.cpp
+@@ -281,18 +281,27 @@ void PipeWireProduce::startThreads()
+     m_passthroughThread = std::thread([this]() {
+         m_passthroughRunning = true;
+         while (m_passthroughRunning) {
+-            std::unique_lock<std::mutex> lock(m_passthroughMutex);
+-            m_passthroughCondition.wait(lock);
+-
+-            if (!m_passthroughRunning) {
+-                break;
++            {
++                std::unique_lock<std::mutex> lock(m_passthroughMutex);
++                m_passthroughCondition.wait(lock, [this]() {
++                    return !m_passthroughRunning || m_pendingFilterFrames.load(std::memory_order_acquire) > 0;
++                });
++                if (!m_passthroughRunning) {
++                    break;
++                }
+             }
+ 
+             auto [filtered, queued] = m_encoder->encodeFrame(m_maxPendingFrames - m_pendingEncodeFrames);
+-            m_pendingFilterFrames -= filtered;
+-            m_pendingEncodeFrames += queued;
+-
+-            m_outputCondition.notify_all();
++            m_pendingFilterFrames.fetch_sub(filtered, std::memory_order_release);
++            if (queued > 0) {
++                {
++                    std::lock_guard<std::mutex> outLock(m_outputMutex);
++                    m_pendingEncodeFrames.fetch_add(queued, std::memory_order_release);
++                }
++                m_outputCondition.notify_all();
++            } else if (filtered == 0) {
++                std::this_thread::sleep_for(std::chrono::microseconds(250));
++            }
+         }
+     });
+ #if defined(Q_OS_OPENBSD)
+@@ -304,18 +313,29 @@ void PipeWireProduce::startThreads()
+     m_outputThread = std::thread([this]() {
+         m_outputRunning = true;
+         while (m_outputRunning) {
+-            std::unique_lock<std::mutex> lock(m_outputMutex);
+-            m_outputCondition.wait(lock);
+-
+-            if (!m_outputRunning) {
+-                break;
++            {
++                std::unique_lock<std::mutex> lock(m_outputMutex);
++                if (m_audioEncoder) {
++                    m_outputCondition.wait_for(lock, std::chrono::milliseconds(4), [this]() {
++                        return !m_outputRunning || m_pendingEncodeFrames.load(std::memory_order_acquire) > 0;
++                    });
++                } else {
++                    m_outputCondition.wait(lock, [this]() {
++                        return !m_outputRunning || m_pendingEncodeFrames.load(std::memory_order_acquire) > 0;
++                    });
++                }
++                if (!m_outputRunning) {
++                    break;
++                }
+             }
+ 
+             auto received = m_encoder->receivePacket();
+-            m_pendingEncodeFrames -= received;
++            m_pendingEncodeFrames.fetch_sub(received, std::memory_order_release);
+             m_processedFrames += received;
+             if (received > 0) {
+                 m_anyFrameEncoded = true;
++            } else if (m_pendingEncodeFrames.load(std::memory_order_acquire) > 0) {
++                std::this_thread::sleep_for(std::chrono::microseconds(250));
+             }
+ 
+             if (m_audioEncoder) {
+@@ -326,7 +346,9 @@ void PipeWireProduce::startThreads()
+             // Notify the produce thread that the count of processed frames has
+             // changed and it can do cleanup if needed, making sure that that
+             // handling is done on the right thread.
+-            QMetaObject::invokeMethod(this, &PipeWireProduce::handleEncodedFramesChanged, Qt::QueuedConnection);
++            if (m_deactivated) {
++                QMetaObject::invokeMethod(this, &PipeWireProduce::handleEncodedFramesChanged, Qt::QueuedConnection);
++            }
+         }
+     });
+ #if defined(Q_OS_OPENBSD)
+@@ -339,13 +361,19 @@ void PipeWireProduce::startThreads()
+ void PipeWireProduce::stopThreads()
+ {
+     if (m_passthroughThread.joinable()) {
+-        m_passthroughRunning = false;
++        {
++            std::lock_guard<std::mutex> lock(m_passthroughMutex);
++            m_passthroughRunning = false;
++        }
+         m_passthroughCondition.notify_all();
+         m_passthroughThread.join();
+     }
+ 
+     if (m_outputThread.joinable()) {
+-        m_outputRunning = false;
++        {
++            std::lock_guard<std::mutex> lock(m_outputMutex);
++            m_outputRunning = false;
++        }
+         m_outputCondition.notify_all();
+         m_outputThread.join();
+     }
+@@ -722,7 +750,7 @@ void PipeWireProduce::processFrame(const PipeWireFrame &frame)
+         }
+ 
+         auto frameTime = 1000.0 / (m_maxFramerate.numerator / m_maxFramerate.denominator);
+-        if ((pts - m_previousPts) < frameTime) {
++        if ((pts - m_previousPts) + 1.0 < frameTime) {
+             return;
+         }
+     }
+@@ -750,7 +778,10 @@ void PipeWireProduce::processFrame(const PipeWireFrame &frame)
+         return;
+     }
+ 
+-    m_pendingFilterFrames++;
++    {
++        std::lock_guard<std::mutex> lock(m_passthroughMutex);
++        m_pendingFilterFrames.fetch_add(1, std::memory_order_release);
++    }
+     m_previousPts = pts;
+ 
+     m_passthroughCondition.notify_all();
+-- 
+2.56.1
+
