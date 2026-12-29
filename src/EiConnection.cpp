@@ -218,7 +218,12 @@ void EiConnection::sendEvent(const std::shared_ptr<QEvent> &event, const QSize &
         }
         auto we = std::static_pointer_cast<QWheelEvent>(event);
         auto delta = we->angleDelta();
-        ei_device_scroll_discrete(pointerDevice->device(), delta.x(), delta.y());
+        if ((delta.x() % 120 == 0) && (delta.y() % 120 == 0) && (!delta.isNull())) {
+            ei_device_scroll_discrete(pointerDevice->device(), delta.x(), delta.y());
+        } else if (!delta.isNull()) {
+            // Smooth pixel scrolling for high-resolution trackpads (e.g. macOS RDP clients)
+            ei_device_scroll_delta(pointerDevice->device(), delta.x() * (15.0 / 120.0), delta.y() * (15.0 / 120.0));
+        }
         ei_device_frame(pointerDevice->device(), ei_now(m_ei));
         break;
     }

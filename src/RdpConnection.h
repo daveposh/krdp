@@ -17,6 +17,7 @@ namespace KRdp
 {
 
 class InputHandler;
+class AudioStream;
 class Server;
 class VideoStream;
 class VideoStreamSurface;
@@ -111,6 +112,7 @@ private:
     friend BOOL suppressOutput(rdpContext *, uint8_t, const RECTANGLE_16 *);
 
     friend class Cursor;
+    friend class AudioStream;
     friend class VideoStream;
     friend class VideoStreamSurface;
     friend class NetworkDetection;

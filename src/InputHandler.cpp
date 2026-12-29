@@ -4,6 +4,8 @@
 
 #include "InputHandler.h"
 
+#include <atomic>
+
 #include <QKeyEvent>
 #include <QMetaObject>
 #include <QSet>
@@ -17,50 +19,6 @@
 namespace KRdp
 {
 
-template<typename ReturnType, typename... MethodArgs, typename... CallArgs>
-static BOOL invokeOnInputHandlerThread(InputHandler *inputHandler, ReturnType (InputHandler::*method)(MethodArgs...), CallArgs &&...args)
-{
-    bool handled = false;
-    QMetaObject::invokeMethod(inputHandler, method, Qt::BlockingQueuedConnection, qReturnArg(handled), std::forward<CallArgs>(args)...);
-
-    return handled ? TRUE : FALSE;
-}
-
-BOOL inputSynchronizeEvent(rdpInput *input, uint32_t flags)
-{
-    auto context = reinterpret_cast<PeerContext *>(input->context);
-
-    return invokeOnInputHandlerThread(context->inputHandler, &InputHandler::synchronizeEvent, flags);
-}
-
-BOOL inputMouseEvent(rdpInput *input, uint16_t flags, uint16_t x, uint16_t y)
-{
-    auto context = reinterpret_cast<PeerContext *>(input->context);
-
-    return invokeOnInputHandlerThread(context->inputHandler, &InputHandler::mouseEvent, x, y, flags);
-}
-
-BOOL inputExtendedMouseEvent(rdpInput *input, uint16_t flags, uint16_t x, uint16_t y)
-{
-    auto context = reinterpret_cast<PeerContext *>(input->context);
-
-    return invokeOnInputHandlerThread(context->inputHandler, &InputHandler::extendedMouseEvent, x, y, flags);
-}
-
-BOOL inputKeyboardEvent(rdpInput *input, uint16_t flags, uint8_t code)
-{
-    auto context = reinterpret_cast<PeerContext *>(input->context);
-
-    return invokeOnInputHandlerThread(context->inputHandler, &InputHandler::keyboardEvent, uint16_t(code), flags);
-}
-
-BOOL inputUnicodeKeyboardEvent(rdpInput *input, uint16_t flags, uint16_t code)
-{
-    auto context = reinterpret_cast<PeerContext *>(input->context);
-
-    return invokeOnInputHandlerThread(context->inputHandler, &InputHandler::unicodeKeyboardEvent, code, flags);
-}
-
 class KRDP_NO_EXPORT InputHandler::Private
 {
 public:
@@ -70,7 +28,105 @@ public:
     // Keycodes the client currently holds, so they can be released if a key-release
     // is lost and the client re-synchronizes its keyboard state.
     QSet<quint32> pressedKeys;
+
+    // Coalesce high-rate (120-240 Hz) pointer motion packets asynchronously so the
+    // FreeRDP session thread never stalls on Qt::BlockingQueuedConnection.
+    std::atomic<uint32_t> pendingMovePacked{0};
+    std::atomic_bool movePending{false};
+
+    void flushCoalescedMove(InputHandler *inputHandler)
+    {
+        if (movePending.exchange(false, std::memory_order_acq_rel)) {
+            const uint32_t packed = pendingMovePacked.load(std::memory_order_acquire);
+            const uint16_t mx = static_cast<uint16_t>(packed >> 16);
+            const uint16_t my = static_cast<uint16_t>(packed & 0xFFFFu);
+            inputHandler->mouseEvent(mx, my, PTR_FLAGS_MOVE);
+        }
+    }
 };
+
+BOOL inputSynchronizeEvent(rdpInput *input, uint32_t flags)
+{
+    auto *handler = reinterpret_cast<PeerContext *>(input->context)->inputHandler;
+    QMetaObject::invokeMethod(
+        handler,
+        [handler, flags]() {
+            handler->synchronizeEvent(flags);
+        },
+        Qt::QueuedConnection);
+    return TRUE;
+}
+
+BOOL inputMouseEvent(rdpInput *input, uint16_t flags, uint16_t x, uint16_t y)
+{
+    auto *handler = reinterpret_cast<PeerContext *>(input->context)->inputHandler;
+    if (flags == PTR_FLAGS_MOVE) {
+        handler->d->pendingMovePacked.store((static_cast<uint32_t>(x) << 16) | static_cast<uint32_t>(y), std::memory_order_release);
+        if (!handler->d->movePending.exchange(true, std::memory_order_acq_rel)) {
+            QMetaObject::invokeMethod(
+                handler,
+                [handler]() {
+                    handler->d->flushCoalescedMove(handler);
+                },
+                Qt::QueuedConnection);
+        }
+        return TRUE;
+    }
+
+    QMetaObject::invokeMethod(
+        handler,
+        [handler, x, y, flags]() {
+            handler->d->flushCoalescedMove(handler);
+            handler->mouseEvent(x, y, flags);
+        },
+        Qt::QueuedConnection);
+    return TRUE;
+}
+
+BOOL inputExtendedMouseEvent(rdpInput *input, uint16_t flags, uint16_t x, uint16_t y)
+{
+    if (!(flags & (PTR_FLAGS_MOVE | PTR_XFLAGS_BUTTON1 | PTR_XFLAGS_BUTTON2))) {
+        return FALSE;
+    }
+    if (flags & PTR_FLAGS_MOVE) {
+        return inputMouseEvent(input, PTR_FLAGS_MOVE, x, y);
+    }
+    auto *handler = reinterpret_cast<PeerContext *>(input->context)->inputHandler;
+    QMetaObject::invokeMethod(
+        handler,
+        [handler, x, y, flags]() {
+            handler->d->flushCoalescedMove(handler);
+            handler->extendedMouseEvent(x, y, flags);
+        },
+        Qt::QueuedConnection);
+    return TRUE;
+}
+
+BOOL inputKeyboardEvent(rdpInput *input, uint16_t flags, uint8_t code)
+{
+    auto *handler = reinterpret_cast<PeerContext *>(input->context)->inputHandler;
+    QMetaObject::invokeMethod(
+        handler,
+        [handler, code, flags]() {
+            handler->d->flushCoalescedMove(handler);
+            handler->keyboardEvent(uint16_t(code), flags);
+        },
+        Qt::QueuedConnection);
+    return TRUE;
+}
+
+BOOL inputUnicodeKeyboardEvent(rdpInput *input, uint16_t flags, uint16_t code)
+{
+    auto *handler = reinterpret_cast<PeerContext *>(input->context)->inputHandler;
+    QMetaObject::invokeMethod(
+        handler,
+        [handler, code, flags]() {
+            handler->d->flushCoalescedMove(handler);
+            handler->unicodeKeyboardEvent(code, flags);
+        },
+        Qt::QueuedConnection);
+    return TRUE;
+}
 
 InputHandler::InputHandler(KRdp::RdpConnection *session)
     : QObject(nullptr)

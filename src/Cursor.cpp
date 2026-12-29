@@ -20,6 +20,27 @@ static QByteArray createXorMask(const QImage &image)
     return QByteArray(reinterpret_cast<char *>(converted.bits()), converted.sizeInBytes());
 }
 
+static QByteArray createAndMask(const QImage &image)
+{
+    auto converted = image.convertToFormat(QImage::Format_ARGB32);
+    converted.flip(Qt::Vertical);
+    const int width = converted.width();
+    const int height = converted.height();
+    // 1-bpp bottom-up mask, padded to a 16-bit (2-byte) boundary per MS-RDPBCGR.
+    const int rowBytes = ((width + 15) / 16) * 2;
+    QByteArray andMask(rowBytes * height, '\0');
+    for (int y = 0; y < height; ++y) {
+        const auto *row = reinterpret_cast<const QRgb *>(converted.constScanLine(y));
+        auto *dst = reinterpret_cast<quint8 *>(andMask.data()) + y * rowBytes;
+        for (int x = 0; x < width; ++x) {
+            if (qAlpha(row[x]) == 0) {
+                dst[x >> 3] |= (0x80 >> (x & 7));
+            }
+        }
+    }
+    return andMask;
+}
+
 bool Cursor::CursorUpdate::operator==(const Cursor::CursorUpdate &other) const
 {
     return hotspot == other.hotspot && image == other.image;
@@ -111,6 +132,8 @@ void Cursor::update(const Cursor::CursorUpdate &update)
         d->cursorCache.erase(lru);
     }
 
+    auto andMask = createAndMask(newCursor.image);
+    auto xorMask = createXorMask(newCursor.image);
     if (update.image.width() < 96 && update.image.height() < 96) {
         POINTER_NEW_UPDATE pointerNewUpdate;
         pointerNewUpdate.xorBpp = 32;
@@ -120,9 +143,8 @@ void Cursor::update(const Cursor::CursorUpdate &update)
         colorUpdate.hotSpotY = newCursor.hotspot.y();
         colorUpdate.width = newCursor.image.width();
         colorUpdate.height = newCursor.image.height();
-        colorUpdate.lengthAndMask = 0;
-        colorUpdate.andMaskData = nullptr;
-        auto xorMask = createXorMask(newCursor.image);
+        colorUpdate.lengthAndMask = andMask.size();
+        colorUpdate.andMaskData = reinterpret_cast<BYTE *>(andMask.data());
         colorUpdate.lengthXorMask = xorMask.size();
         colorUpdate.xorMaskData = reinterpret_cast<BYTE *>(xorMask.data());
         updatePointer->PointerNew(context, &pointerNewUpdate);
@@ -134,17 +156,12 @@ void Cursor::update(const Cursor::CursorUpdate &update)
         pointerLargeUpdate.hotSpotY = newCursor.hotspot.y();
         pointerLargeUpdate.width = newCursor.image.width();
         pointerLargeUpdate.height = newCursor.image.height();
-        pointerLargeUpdate.lengthAndMask = 0;
-        pointerLargeUpdate.andMaskData = nullptr;
-        auto xorMask = createXorMask(newCursor.image);
+        pointerLargeUpdate.lengthAndMask = andMask.size();
+        pointerLargeUpdate.andMaskData = reinterpret_cast<BYTE *>(andMask.data());
         pointerLargeUpdate.lengthXorMask = xorMask.size();
         pointerLargeUpdate.xorMaskData = reinterpret_cast<BYTE *>(xorMask.data());
         updatePointer->PointerLarge(context, &pointerLargeUpdate);
     }
-
-    POINTER_CACHED_UPDATE pointerCachedUpdate;
-    pointerCachedUpdate.cacheIndex = newCursor.cacheId;
-    updatePointer->PointerCached(context, &pointerCachedUpdate);
 
     // Actually insert the new cursor into the cache.
     auto inserted = d->cursorCache.insert(newCursor.cacheId, newCursor);

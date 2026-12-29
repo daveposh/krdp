@@ -16,6 +16,8 @@ endif()
 
 target_sources(KRdp PRIVATE
     AbstractSession.cpp
+    AudioStream.cpp
+    AudioStream.h
     Clipboard.cpp
     Clipboard.h
     DisplayControl.cpp
@@ -82,6 +84,7 @@ target_link_libraries(KRdp PUBLIC
     K::KPipeWireRecord
     K::KPipeWireDmaBuf
     PkgConfig::Libei
+    PkgConfig::PipeWire
     XKB::XKB
 )
 

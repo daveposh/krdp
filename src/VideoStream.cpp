@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -40,13 +41,13 @@ namespace KRdp
 
 namespace clk = std::chrono;
 
-constexpr qsizetype MaximumInFlightFrames = 2; // in-flight window floor
+constexpr qsizetype MaximumInFlightFrames = 6; // in-flight window floor (prevents client decode-ACK pipeline stalls at 4K/120Hz)
 constexpr double InFlightGain = 1.0; // window spans this many round trips of frames
 constexpr double LatencyBudgetSec = 1.0; // never buffer more than this many seconds of video
 constexpr double MinimumWindowFrameRate = 5.0; // floor for producer-rate window sizing (avoids stop-and-wait)
 constexpr double ProducerFpsEwmaAlpha = 0.25; // smoothing for the producer-rate estimate
 constexpr double RttEwmaAlpha = 0.125; // second-stage smoothing of the (already windowed) averageRTT
-constexpr double MinimumValidRttMs = 5.0; // ignore implausibly-low RTT samples
+constexpr double MinimumValidRttMs = 0.1; // accept sub-5ms direct USB/LAN RTT samples
 constexpr double MaximumValidRttMs = 60000.0; // ignore garbage RTT samples
 
 constexpr qsizetype HighQueueCount = 3; // Level of frames in the pending-send queue that pauses frames pre-encoder
@@ -164,12 +165,13 @@ public:
 
     std::jthread frameSubmissionThread;
     std::mutex frameQueueMutex;
+    std::condition_variable_any frameQueueCondition;
     QQueue<VideoFrame> frameQueue;
     QSet<uint32_t> pendingFrames;
     bool frameAcknowledgementSuspended = false;
     std::mutex pendingFramesMutex;
 
-    std::atomic_int requestedFrameRate = 60;
+    std::atomic_int requestedFrameRate = 120;
     std::atomic<qsizetype> maxInFlight{MaximumInFlightFrames}; // recomputed from RTT on rttChanged
     // Producer-rate estimate for window sizing (see VideoStream::effectiveProducerFps()).
     std::atomic<uint64_t> producedFrames = 0; // frames entering krdp; written from frame callbacks
@@ -341,20 +343,20 @@ bool VideoStream::initialize()
 
     d->frameSubmissionThread = std::jthread([this](std::stop_token token) {
         while (!token.stop_requested()) {
-            if (!hasInFlightCapacity() || !d->gfxContext || !d->capsConfirmed) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                continue;
-            }
-
             VideoFrame nextFrame;
             {
                 std::unique_lock lock(d->frameQueueMutex);
-                if (!d->frameQueue.isEmpty()) {
+                d->frameQueueCondition.wait_for(lock, token, std::chrono::milliseconds(16), [this]() {
+                    return !d->frameQueue.isEmpty() && d->gfxContext && d->capsConfirmed && hasInFlightCapacity();
+                });
+                if (token.stop_requested()) {
+                    break;
+                }
+                if (!d->frameQueue.isEmpty() && d->gfxContext && d->capsConfirmed && hasInFlightCapacity()) {
                     nextFrame = d->frameQueue.takeFirst();
                 }
             }
             if (nextFrame.size.isEmpty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1000) / d->requestedFrameRate.load());
                 continue;
             }
             sendFrame(nextFrame);
@@ -429,6 +431,7 @@ void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
         nextFrame.damage += lastDamage;
         d->frameQueue.append(std::move(nextFrame));
     }
+    d->frameQueueCondition.notify_one();
     updateBackpressure();
 }
 
@@ -612,6 +615,7 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
     }
 
     d->capsConfirmed = true;
+    d->frameQueueCondition.notify_one();
 
     return CHANNEL_RC_OK;
 }
@@ -620,22 +624,23 @@ uint32_t VideoStream::onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *fra
 {
     auto id = frameAcknowledge->frameId;
 
-    std::lock_guard lock(d->pendingFramesMutex);
+    {
+        std::lock_guard lock(d->pendingFramesMutex);
 
-    d->frameAcknowledgementSuspended = frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT;
-    if (d->frameAcknowledgementSuspended) {
-        d->pendingFrames.clear();
-        return CHANNEL_RC_OK;
+        d->frameAcknowledgementSuspended = frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT;
+        if (d->frameAcknowledgementSuspended) {
+            d->pendingFrames.clear();
+        } else {
+            auto itr = d->pendingFrames.constFind(id);
+            if (itr == d->pendingFrames.cend()) {
+                qCWarning(KRDP) << "Got frame acknowledge for an unknown frame";
+                return CHANNEL_RC_OK;
+            }
+            d->pendingFrames.erase(itr);
+        }
     }
 
-    auto itr = d->pendingFrames.constFind(id);
-    if (itr == d->pendingFrames.cend()) {
-        qCWarning(KRDP) << "Got frame acknowledge for an unknown frame";
-        return CHANNEL_RC_OK;
-    }
-
-    d->pendingFrames.erase(itr);
-
+    d->frameQueueCondition.notify_one();
     return CHANNEL_RC_OK;
 }
 
@@ -838,6 +843,7 @@ void VideoStream::updateInFlightWindow()
         window = std::clamp(bdp, qsizetype(MaximumInFlightFrames), cap);
     }
     d->maxInFlight.store(window);
+    d->frameQueueCondition.notify_one();
 }
 
 void VideoStream::updateAdaptiveQuality()

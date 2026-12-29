@@ -13,6 +13,9 @@
 #include <optional>
 
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 
 #include <QHostAddress>
 #include <QStandardPaths>
@@ -25,8 +28,10 @@
 #include <freerdp/server/cliprdr.h>
 
 #include <freerdp/channels/drdynvc.h>
+#include <freerdp/channels/rdpsnd.h>
 
 #include "AbstractSession.h"
+#include "AudioStream.h"
 #include "Clipboard.h"
 #include "Cursor.h"
 #include "DisplayControl.h"
@@ -249,6 +254,7 @@ public:
 
     std::unique_ptr<InputHandler> inputHandler;
     std::unique_ptr<VideoStream> videoStream;
+    std::unique_ptr<AudioStream> audioStream;
     std::unique_ptr<Cursor> cursor;
     std::unique_ptr<NetworkDetection> networkDetection;
     std::unique_ptr<Clipboard> clipboard;
@@ -292,6 +298,7 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
         }
     });
     d->cursor = std::make_unique<Cursor>(this);
+    d->audioStream = std::make_unique<AudioStream>(this);
     d->networkDetection = std::make_unique<NetworkDetection>(this);
     d->clipboard = std::make_unique<Clipboard>(this);
     d->displayControl = std::make_unique<DisplayControl>(this);
@@ -396,6 +403,9 @@ void RdpConnection::initialize()
 {
     setState(State::Starting);
 
+    const int nodelay = 1;
+    setsockopt(static_cast<int>(d->socketHandle), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
     d->peer = freerdp_peer_new(d->socketHandle);
     if (!d->peer) {
         qCWarning(KRDP) << "Failed to create peer";
@@ -458,8 +468,8 @@ void RdpConnection::initialize()
     // PSEUDO_XSERVER is apparently required for things to work properly.
     freerdp_settings_set_uint32(settings, FreeRDP_OsMinorType, OSMINORTYPE_PSEUDO_XSERVER);
 
-    // TODO: Implement audio support
-    freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, false);
+    freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, true);
+    freerdp_settings_set_bool(settings, FreeRDP_AudioCapture, false);
 
     freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
 
@@ -482,7 +492,7 @@ void RdpConnection::initialize()
     freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, true);
 
     freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, true);
-    freerdp_settings_set_bool(settings, FreeRDP_RemoteConsoleAudio, true);
+    freerdp_settings_set_bool(settings, FreeRDP_RemoteConsoleAudio, false);
     freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, false);
     freerdp_settings_set_bool(settings, FreeRDP_NSCodec, false);
     freerdp_settings_set_bool(settings, FreeRDP_FrameMarkerCommandEnabled, true);
@@ -553,6 +563,7 @@ void RdpConnection::run(std::stop_token stopToken)
         }
 
         const bool cliprdrJoined = WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, CLIPRDR_SVC_CHANNEL_NAME);
+        const bool rdpsndJoined = WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, RDPSND_CHANNEL_NAME);
         const bool drdynvcJoined = WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, DRDYNVC_SVC_CHANNEL_NAME);
         const BYTE drdynvcState = WTSVirtualChannelManagerGetDrdynvcState(context->virtualChannelManager);
 
@@ -566,6 +577,14 @@ void RdpConnection::run(std::stop_token stopToken)
         if (WTSVirtualChannelManagerCheckFileDescriptorEx(context->virtualChannelManager, FALSE) != TRUE) {
             qCDebug(KRDP) << "Unable to check Virtual Channel Manager file descriptor, closing connection";
             break;
+        }
+
+        if (d->peer->connected && (d->state == State::Activated || d->state == State::Streaming)) {
+            if (rdpsndJoined) {
+                d->audioStream->initialize(true);
+            } else if (drdynvcJoined && drdynvcState == DRDYNVC_STATE_READY) {
+                d->audioStream->initialize(false);
+            }
         }
 
         if (d->peer->connected && d->state == State::Activated && cliprdrJoined) {
@@ -715,6 +734,7 @@ bool RdpConnection::onPostConnect()
 
 bool RdpConnection::onClose()
 {
+    d->audioStream->close();
     d->displayControl->close();
     d->clipboard->close();
     d->videoStream->close();
