@@ -42,12 +42,6 @@ KCM.ScrollViewKCM {
             restartServerWarning.visible = toggleServerSwitch.checked;
             kcm.toggleAutoconnect(settings.autostart);
         }
-        function onGenerateCertificateSucceeded(): void {
-            certificateError.visible = false;
-        }
-        function onGenerateCertificateFailed(): void {
-            certificateError.visible = true;
-        }
         function onKeychainError(errorText: string): void {
             keychainErrorDialog.errorText = errorText;
             keychainErrorDialog.open();
@@ -106,10 +100,6 @@ KCM.ScrollViewKCM {
         }
 
         CodecError {}
-
-        CertError {
-            id: certificateError
-        }
 
         Kirigami.InlineMessage {
             type: Kirigami.MessageType.Warning
@@ -227,8 +217,6 @@ KCM.ScrollViewKCM {
             contentItem: Kirigami.Form {
                 id: settingsLayout
 
-                readonly property bool showAdvancedCertUI: !autoGenCertSwitch.checked
-
                 Kirigami.FormGroup {
                     title: i18nc("@title:group", "Server Settings")
 
@@ -299,7 +287,7 @@ KCM.ScrollViewKCM {
                     Kirigami.FormSeparator {}
 
                     Kirigami.FormEntry {
-                        title: i18n("Quality:")
+                        title: i18nc("part of a sentence: 'Video priority: Responsiveness/Quality'", "Video priority:")
 
                         contentItem: ColumnLayout {
                             Kirigami.FormData.buddyFor: qualitySlider
@@ -335,14 +323,14 @@ KCM.ScrollViewKCM {
 
                                 QQC2.Label {
                                     Layout.fillWidth: true
-                                    text: i18nc("Animation speed", "Responsiveness")
+                                    text: i18nc("@label:slider Video priority", "Responsiveness")
                                     textFormat: Text.PlainText
                                     horizontalAlignment: Text.AlignLeft
                                 }
 
                                 QQC2.Label {
                                     Layout.fillWidth: true
-                                    text: i18nc("Animation speed", "Quality")
+                                    text: i18nc("@label:slider Video priority", "Quality")
                                     textFormat: Text.PlainText
                                     horizontalAlignment: Text.AlignRight
                                 }
@@ -368,33 +356,7 @@ KCM.ScrollViewKCM {
                     title: i18nc("@title:group", "Security Certificates")
 
                     Kirigami.FormEntry {
-                        title: i18nc("part of a sentence: 'Generate certificates [automatically]'", "Generate certificates:")
-
-                        contentItem: QQC2.CheckBox {
-                            id: autoGenCertSwitch
-
-                            text: i18nc("part of a sentence: '[Generate certificates] automatically'", "Automatically")
-                            checked: settings.autogenerateCertificates
-                            onCheckedChanged: {
-                                settings.autogenerateCertificates = checked;
-                                if (checked) {
-                                    kcm.generateCertificate();
-
-                                    certPathField.text = kcm.defaultCertificatePath;
-                                    certKeyPathField.text = kcm.defaultCertificateKeyPath;
-                                }
-                            }
-
-                            KCM.SettingStateBinding {
-                                configObject: settings
-                                settingName: "autogenerateCertificates"
-                            }
-                        }
-                    }
-
-                    Kirigami.FormEntry {
-                        title: i18n("Certificate path:")
-                        visible: settingsLayout.showAdvancedCertUI
+                        title: i18nc("@label:textbox Security certificate file path", "Certificate:")
 
                         contentItem: RowLayout {
                             Kirigami.FormData.buddyFor: certPathField
@@ -407,17 +369,18 @@ KCM.ScrollViewKCM {
 
                                 rightActions: Kirigami.Action {
                                     icon.name: "edit-clear-symbolic"
-                                    visible: certPathField.text !== ""
+                                    visible: settings.certificate !== ""
                                     onTriggered: {
-                                        certPathField.text = ""
+                                        settings.certificate = ""
                                     }
                                 }
 
                                 text: settings.certificate
-                                onAccepted: settings.certificate = text
+                                onTextChanged: settings.certificate = text
 
-                                KCM.SettingHighlighter {
-                                    highlight: certPathField.text !== kcm.defaultCertificatePath
+                                KCM.SettingStateBinding {
+                                    configObject: settings
+                                    settingName: "certificate"
                                 }
                             }
 
@@ -442,8 +405,7 @@ KCM.ScrollViewKCM {
                     }
 
                     Kirigami.FormEntry {
-                        title: i18n("Certificate key path:")
-                        visible: settingsLayout.showAdvancedCertUI
+                        title: i18nc("@label:textbox Security certificate key file path", "Certificate key:")
 
                         contentItem: RowLayout {
                             Kirigami.FormData.buddyFor: certKeyPathField
@@ -456,17 +418,18 @@ KCM.ScrollViewKCM {
 
                                 rightActions: Kirigami.Action {
                                     icon.name: "edit-clear-symbolic"
-                                    visible: certKeyPathField.text !== ""
+                                    visible: settings.certificateKey !== ""
                                     onTriggered: {
-                                        certKeyPathField.text = ""
+                                        settings.certificateKey = ""
                                     }
                                 }
 
                                 text: settings.certificateKey
-                                onAccepted: settings.certificateKey = text
+                                onTextChanged: settings.certificateKey = text
 
-                                KCM.SettingHighlighter {
-                                    highlight: certKeyPathField.text !== kcm.defaultCertificateKeyPath
+                                KCM.SettingStateBinding {
+                                    configObject: settings
+                                    settingName: "certificateKey"
                                 }
                             }
 

@@ -22,6 +22,7 @@ namespace KRdp
 {
 
 class RdpConnection;
+class DisplayControl;
 class VideoStreamSurface;
 
 /**
@@ -49,7 +50,7 @@ public:
         Progressive,
     };
 
-    explicit VideoStream(RdpConnection *session);
+    explicit VideoStream(RdpConnection *session, DisplayControl *displayControl);
     ~VideoStream() override;
 
     static bool h264Disabled();
@@ -59,16 +60,6 @@ public:
     Q_SIGNAL void closed();
     Q_SIGNAL void sizeChanged(const QSize &size);
     Q_SIGNAL void cursorChanged(const PipeWireCursor &cursor);
-
-    /**
-     * Queue a frame to be sent to the client.
-     *
-     * This will add the provided frame to the queue of frames that should
-     * be sent to the client.
-     *
-     * \param frame The frame to send.
-     */
-    void queueFrame(const VideoFrame &frame);
 
     /**
      * Indicate that the video state should be reset.
@@ -98,8 +89,6 @@ private:
     friend uint32_t gfxCapsAdvertise(RdpgfxServerContext *, const RDPGFX_CAPS_ADVERTISE_PDU *);
     friend uint32_t gfxFrameAcknowledge(RdpgfxServerContext *, const RDPGFX_FRAME_ACKNOWLEDGE_PDU *);
 
-    void updateBackpressure();
-
     bool onChannelIdAssigned(uint32_t channelId);
     uint32_t onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdvertise);
     uint32_t onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *frameAcknowledge);
@@ -109,13 +98,13 @@ private:
     void setActiveEncodingMode(EncodingMode mode);
     void setSize(const QSize &size);
     bool streamingEnabled() const;
+    bool acceptsFrames() const;
+    void frameProduced();
     void failVideoInitialization();
     void destroySurface();
     void performReset(QSize size);
     bool hasInFlightCapacity() const;
-    void sendFrame(const VideoFrame &frame);
-    void sendFrameH264(const VideoFrame &frame);
-    void sendFrameProgressive(const VideoFrame &frame);
+    void sendNextFrame();
 
     void updateInFlightWindow();
     double effectiveProducerFps();

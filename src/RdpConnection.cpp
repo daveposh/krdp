@@ -164,12 +164,12 @@ static int pamAuthenticate(const QString &user, const QString &password)
     int pam_status = 0;
     RdpConnectionPamHandle info = {0};
 
-    info.appdata.user = user.toLatin1();
-    info.appdata.password = password.toLatin1();
+    info.appdata.user = user.toUtf8();
+    info.appdata.password = password.toUtf8();
     info.pamc.conv = &pam_conv;
     info.pamc.appdata_ptr = &info.appdata;
 
-    pam_status = pam_start("login", 0, &info.pamc, &info.handle);
+    pam_status = pam_start("login", info.appdata.user.constData(), &info.pamc, &info.handle);
 
     if (pam_status != PAM_SUCCESS) {
         qWarning() << "pam_start failure:" << pam_strerror(info.handle, pam_status);
@@ -180,6 +180,7 @@ static int pamAuthenticate(const QString &user, const QString &password)
 
     if (pam_status != PAM_SUCCESS) {
         qWarning() << "pam_authenticate failure:" << pam_strerror(info.handle, pam_status);
+        pam_end(info.handle, pam_status);
         return -1;
     }
 
@@ -187,9 +188,11 @@ static int pamAuthenticate(const QString &user, const QString &password)
 
     if (pam_status != PAM_SUCCESS) {
         qWarning() << "pam_acct_mgmt failure:" << pam_strerror(info.handle, pam_status);
+        pam_end(info.handle, pam_status);
         return -1;
     }
 
+    pam_end(info.handle, PAM_SUCCESS);
     return 1;
 }
 
@@ -253,12 +256,12 @@ public:
     qintptr socketHandle;
 
     std::unique_ptr<InputHandler> inputHandler;
+    std::unique_ptr<DisplayControl> displayControl;
     std::unique_ptr<VideoStream> videoStream;
     std::unique_ptr<AudioStream> audioStream;
     std::unique_ptr<Cursor> cursor;
     std::unique_ptr<NetworkDetection> networkDetection;
     std::unique_ptr<Clipboard> clipboard;
-    std::unique_ptr<DisplayControl> displayControl;
 
     freerdp_peer *peer = nullptr;
 
@@ -290,7 +293,8 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
     d->socketHandle = socketHandle;
 
     d->inputHandler = std::make_unique<InputHandler>(this);
-    d->videoStream = std::make_unique<VideoStream>(this);
+    d->displayControl = std::make_unique<DisplayControl>(this);
+    d->videoStream = std::make_unique<VideoStream>(this, d->displayControl.get());
     connect(d->videoStream.get(), &VideoStream::closed, this, [this]() {
         if (d->state == State::Running || d->state == State::Streaming) {
             qCDebug(KRDP) << "Video stream closed, closing session";
@@ -301,7 +305,6 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
     d->audioStream = std::make_unique<AudioStream>(this);
     d->networkDetection = std::make_unique<NetworkDetection>(this);
     d->clipboard = std::make_unique<Clipboard>(this);
-    d->displayControl = std::make_unique<DisplayControl>(this);
 
     QMetaObject::invokeMethod(this, &RdpConnection::initialize, Qt::QueuedConnection);
 }
@@ -358,6 +361,9 @@ void RdpConnection::close(RdpConnection::CloseReason reason)
     case CloseReason::VideoInitFailed:
         freerdp_set_error_info(d->peer->context->rdp, ERRINFO_GRAPHICS_SUBSYSTEM_FAILED);
         break;
+    case CloseReason::OtherConnection:
+        freerdp_set_error_info(d->peer->context->rdp, ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION);
+        break;
     case CloseReason::None:
         break;
     }
@@ -409,6 +415,8 @@ void RdpConnection::initialize()
     d->peer = freerdp_peer_new(d->socketHandle);
     if (!d->peer) {
         qCWarning(KRDP) << "Failed to create peer";
+
+        setState(State::Closed);
         return;
     }
 
@@ -421,6 +429,8 @@ void RdpConnection::initialize()
     auto result = freerdp_peer_context_new_ex(d->peer, d->server->rdpSettings());
     if (!result) {
         qCWarning(KRDP) << "Failed to create peer context";
+
+        setState(State::Closed);
         return;
     }
 
@@ -434,25 +444,33 @@ void RdpConnection::initialize()
     if (!usePamAuthentication) {
         if (!createSamFile(d->samFile, d->server->users())) {
             qFatal("Failed to create SAM database");
+
+            setState(State::Closed);
             return;
         }
 
         if (!freerdp_settings_set_string(settings, FreeRDP_NtlmSamFile, d->samFile.fileName().toUtf8().constData())) {
             qFatal("Failed to set SAM database");
+
+            setState(State::Closed);
             return;
         }
     }
 
-    auto certificate = freerdp_certificate_new_from_file(d->server->tlsCertificate().string().data());
+    auto certificate = freerdp_certificate_new_from_pem(d->server->tlsCertificate().toPem().constData());
     if (!certificate) {
-        qCWarning(KRDP) << "Could not read certificate file" << d->server->tlsCertificate().string();
+        qCWarning(KRDP) << "FreeRDP rejected the TLS certificate";
+
+        setState(State::Closed);
         return;
     }
     freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, certificate, 1);
 
-    auto key = freerdp_key_new_from_file(d->server->tlsCertificateKey().string().data());
+    auto key = freerdp_key_new_from_pem(d->server->tlsKey().toPem().constData());
     if (!key) {
-        qCWarning(KRDP) << "Could not read certificate file" << d->server->tlsCertificate().string();
+        qCWarning(KRDP) << "FreeRDP rejected the TLS key";
+
+        setState(State::Closed);
         return;
     }
     freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerRsaKey, key, 1);
@@ -460,7 +478,7 @@ void RdpConnection::initialize()
     freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, false);
     freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, usePamAuthentication);
     freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, !usePamAuthentication);
-    freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, false);
+    freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, !usePamAuthentication);
     // We do not implement RDSTLS, don't rely on FreeRDP's default for it
     freerdp_settings_set_bool(settings, FreeRDP_RdstlsSecurity, false);
 
@@ -516,6 +534,8 @@ void RdpConnection::initialize()
 
     if (!d->peer->Initialize(d->peer)) {
         qCWarning(KRDP) << "Unable to initialize peer";
+
+        setState(State::Closed);
         return;
     }
 
@@ -647,11 +667,6 @@ bool RdpConnection::onCapabilities()
         freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
     }
 
-    if (freerdp_settings_get_uint32(settings,FreeRDP_PointerCacheSize) <= 0) {
-        qCWarning(KRDP) << "Client doesn't support pointer caching, aborting";
-        return false;
-    }
-
     return true;
 }
 
@@ -677,6 +692,14 @@ static std::optional<quint8> qualitySeedForConnectionType(uint32_t connectionTyp
 
 bool RdpConnection::onActivate()
 {
+    // The client's pointer cache size arrives with its Confirm Active, which
+    // answers the Demand Active sent after onCapabilities(); until then the
+    // setting holds the server's own default. Cursor relies on a cache.
+    if (freerdp_settings_get_uint32(d->peer->context->settings, FreeRDP_PointerCacheSize) == 0) {
+        qCWarning(KRDP) << "Client doesn't support pointer caching, aborting";
+        return false;
+    }
+
     setState(State::Activated);
 
     if (!d->qualitySeeded) {
@@ -700,14 +723,14 @@ bool RdpConnection::onPostConnect()
     qCInfo(KRDP) << "New client connected:" << d->peer->hostname << freerdp_peer_os_major_type_string(d->peer) << freerdp_peer_os_minor_type_string(d->peer);
 
     rdpSettings *settings = d->peer->context->settings;
-    const QString username = QString::fromLatin1(freerdp_settings_get_string(settings, FreeRDP_Username)).section(QLatin1Char('\\'), -1);
+    const QString username = QString::fromUtf8(freerdp_settings_get_string(settings, FreeRDP_Username)).section(QLatin1Char('\\'), -1);
 
     if (d->server->usePAMAuthentication()) {
         if (!freerdp_settings_set_bool(settings, FreeRDP_AutoLogonEnabled, true)) {
             return false;
         }
 
-        const QString password = QString::fromLatin1(freerdp_settings_get_string(settings, FreeRDP_Password));
+        const QString password = QString::fromUtf8(freerdp_settings_get_string(settings, FreeRDP_Password));
         qCDebug(KRDP) << "Attempting authenticating user with PAM";
         if (username == KUser().loginName() || KUser().loginName() == QStringLiteral("plasmalogin")) {
             if (pamAuthenticate(username, password) >= 0) {

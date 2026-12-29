@@ -10,6 +10,8 @@
 #include <QMetaObject>
 #include <QSet>
 
+#include <optional>
+
 #include <xkbcommon/xkbcommon.h>
 
 #include "PeerContext_p.h"
@@ -24,7 +26,7 @@ class KRDP_NO_EXPORT InputHandler::Private
 public:
     RdpConnection *session;
     rdpInput *input;
-    QPointF lastMousePosition;
+    std::optional<QPointF> lastMousePosition;
     // Keycodes the client currently holds, so they can be released if a key-release
     // is lost and the client re-synchronizes its keyboard state.
     QSet<quint32> pressedKeys;
@@ -169,6 +171,14 @@ bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
 {
     QPointF position = QPointF(x, y);
 
+    // A client may send a move to where its pointer already is: Microsoft's
+    // client for macOS does when the cursor's shape changes. That says nothing
+    // new, but passed on it would put the cursor back there after something
+    // else moved it, another client or the session's own mouse.
+    if (flags == PTR_FLAGS_MOVE && position == d->lastMousePosition) {
+        return true;
+    }
+
     // Track last known mouse position for wheel events from clients
     // that send (0,0) as the position (e.g. Microsoft Remote Desktop)
     if (flags & PTR_FLAGS_MOVE) {
@@ -186,8 +196,8 @@ bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
 
     if (flags & PTR_FLAGS_WHEEL || flags & PTR_FLAGS_HWHEEL) {
         // Use last known mouse position if the client sends (0,0)
-        if (position.isNull() && !d->lastMousePosition.isNull()) {
-            position = d->lastMousePosition;
+        if (position.isNull() && d->lastMousePosition) {
+            position = *d->lastMousePosition;
         }
         auto axis = flags & WheelRotationMask;
         if (axis & PTR_FLAGS_WHEEL_NEGATIVE) {
@@ -223,15 +233,11 @@ bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
         return true;
     }
 
-    std::shared_ptr<QMouseEvent> event;
-    if (flags & PTR_FLAGS_DOWN) {
-        event = std::make_shared<QMouseEvent>(QEvent::MouseButtonPress, position, QPointF{}, button, button, Qt::NoModifier);
+    if (button != Qt::NoButton) {
+        sendMouseButtonEvent(position, button, flags & PTR_FLAGS_DOWN);
     } else if (flags & PTR_FLAGS_MOVE) {
-        event = std::make_shared<QMouseEvent>(QEvent::MouseMove, position, QPointF{}, button, button, Qt::NoModifier);
-    } else {
-        event = std::make_shared<QMouseEvent>(QEvent::MouseButtonRelease, position, QPointF{}, button, button, Qt::NoModifier);
+        Q_EMIT inputEvent(std::make_shared<QMouseEvent>(QEvent::MouseMove, position, QPointF{}, Qt::NoButton, Qt::NoButton, Qt::NoModifier));
     }
-    Q_EMIT inputEvent(event);
 
     return true;
 }
@@ -251,16 +257,15 @@ bool InputHandler::extendedMouseEvent(uint16_t x, uint16_t y, uint16_t flags)
         return false;
     }
 
-    std::shared_ptr<QMouseEvent> event;
-    if (flags & PTR_XFLAGS_DOWN) {
-        event = std::make_shared<QMouseEvent>(QEvent::MouseButtonPress, QPointF(x, y), QPointF{}, button, button, Qt::KeyboardModifiers{});
-
-    } else {
-        event = std::make_shared<QMouseEvent>(QEvent::MouseButtonRelease, QPointF(x, y), QPointF{}, button, button, Qt::KeyboardModifiers{});
-    }
-    Q_EMIT inputEvent(event);
-
+    sendMouseButtonEvent(QPointF(x, y), button, flags & PTR_XFLAGS_DOWN);
     return true;
+}
+
+void InputHandler::sendMouseButtonEvent(const QPointF &position, Qt::MouseButton button, bool pressed)
+{
+    d->lastMousePosition = position;
+    const auto type = pressed ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease;
+    Q_EMIT inputEvent(std::make_shared<QMouseEvent>(type, position, QPointF{}, button, button, Qt::NoModifier));
 }
 
 bool InputHandler::keyboardEvent(uint16_t code, uint16_t flags)

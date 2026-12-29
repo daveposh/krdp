@@ -8,7 +8,6 @@ if (BUILD_PLASMA_SESSION)
         PRIVATE_CODE
         FILES
             ${PLASMA_WAYLAND_PROTOCOLS_DIR}/zkde-screencast-unstable-v1.xml
-            ${PLASMA_WAYLAND_PROTOCOLS_DIR}/fake-input.xml
             ${Wayland_DATADIR}/wayland.xml
     )
     target_sources(KRdp PRIVATE screencasting.cpp PlasmaScreencastV1Session.cpp)
@@ -41,14 +40,26 @@ target_sources(KRdp PRIVATE
     Cursor.h
     NetworkDetection.cpp
     NetworkDetection.h
+    FreeRDPLogging.cpp
+    FreeRDPLogging.h
+    TlsHelpers.cpp
+    TlsHelpers.h
 )
 
 ecm_qt_declare_logging_category(KRdp
     HEADER krdp_logging.h
     IDENTIFIER KRDP
     CATEGORY_NAME org.kde.krdp
-    DESCRIPTION "KRdp"
-    EXPORT KRdp
+    DESCRIPTION "KRDP"
+    EXPORT KRDP
+)
+
+ecm_qt_declare_logging_category(KRdp
+    HEADER freerdp_logging.h
+    IDENTIFIER FREERDP
+    CATEGORY_NAME com.freerdp
+    DESCRIPTION "FreeRDP"
+    EXPORT FreeRDP
 )
 
 ecm_generate_export_header(KRdp
@@ -75,6 +86,7 @@ target_link_libraries(KRdp PUBLIC
     freerdp
     winpr
     freerdp-server
+    OpenSSL::Crypto
     KF6::CoreAddons
     KF6::GuiAddons
     ${PAM_LIBRARIES}

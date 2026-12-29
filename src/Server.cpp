@@ -4,15 +4,20 @@
 
 #include "Server.h"
 
+#include <fstream>
 #include <vector>
 
 #include <QCoreApplication>
+#include <QFile>
+#include <QProcess>
 
 #include <freerdp/channels/channels.h>
 #include <freerdp/freerdp.h>
 #include <winpr/ssl.h>
 
+#include "FreeRDPLogging.h"
 #include "RdpConnection.h"
+#include "TlsHelpers.h"
 
 #include "krdp_logging.h"
 
@@ -30,8 +35,15 @@ public:
     QList<User> users;
     bool usePamAuthentication = false;
 
-    std::filesystem::path tlsCertificate;
-    std::filesystem::path tlsCertificateKey;
+    template<typename T>
+    struct TlsItem {
+        std::filesystem::path path;
+        T value;
+    };
+    TlsItem<QSslCertificate> tlsCertificate;
+    TlsItem<QSslKey> tlsKey;
+
+    bool autogenerateCertificate = false;
 };
 
 Server::Server(QObject *parent)
@@ -40,6 +52,8 @@ Server::Server(QObject *parent)
 {
     winpr_InitializeSSL(WINPR_SSL_INIT_DEFAULT);
     WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi());
+
+    installFreeRDPLogging();
 }
 
 Server::~Server()
@@ -49,10 +63,45 @@ Server::~Server()
 
 bool Server::start()
 {
-    if (!std::filesystem::exists(d->tlsCertificate) || !std::filesystem::exists(d->tlsCertificateKey)) {
-        qCCritical(KRDP).nospace() << "A valid TLS certificate (" << QString::fromStdString(d->tlsCertificate.filename().string()) << ") and key ("
-                                   << QString::fromStdString(d->tlsCertificateKey.filename().string()) << ") is required for the server to run!";
-        return false;
+    if (d->tlsCertificate.value.isNull() || d->tlsKey.value.isNull()) {
+        if (d->autogenerateCertificate) {
+            qCWarning(KRDP) << "The TLS certificate and/or key are either invalid or missing: they will be automatically generated";
+
+            if (!generateCertificate()) {
+                qCCritical(KRDP) << "Failed to generate TLS certificate and key";
+                return false;
+            }
+        } else {
+            qCCritical(KRDP) << "The TLS certificate and/or key are either invalid or missing: they are required for the server to run!";
+            return false;
+        }
+    }
+
+    // Test and output certificate effective/expired
+    {
+        // We do not error out if the certificate is not valid, these are only warnings and
+        // used to check if our auto-generated certificate needs to be regenerated
+        const auto now = QDateTime::currentDateTimeUtc();
+
+        const QDateTime certificateEffectiveDateTime = d->tlsCertificate.value.effectiveDate();
+        const bool isEffective = now >= certificateEffectiveDateTime;
+        if (!isEffective) {
+            qCWarning(KRDP) << "The TLS certificate is not yet effective:" << (d->autogenerateCertificate ? "it will be regenerated" : "it should be replaced");
+        }
+
+        const QDateTime certificateExpiryDateTime = d->tlsCertificate.value.expiryDate();
+        const auto certificateDays = now.secsTo(certificateExpiryDateTime) / 86400; // daysTo does not round as wanted
+        const bool isExpiredOrCloseTo = certificateDays <= 30;
+        if (isExpiredOrCloseTo) {
+            const bool isExpired = now >= certificateExpiryDateTime;
+            qCWarning(KRDP) << "The TLS certificate" << (isExpired ? "expired" : "expires in") << (isExpired ? -certificateDays : certificateDays)
+                            << (isExpired ? "day(s) ago:" : "day(s):") << (d->autogenerateCertificate ? "it will be regenerated" : "it should be replaced");
+        }
+
+        // Re-generate where appropriate, i.e. not effective (corrected system clock) or expired / close to expiry
+        if (d->autogenerateCertificate && (!isEffective || isExpiredOrCloseTo) && !generateCertificate()) {
+            qCWarning(KRDP) << "Failed to generate TLS certificate and key";
+        }
     }
 
     if (!listen(d->address, d->port)) {
@@ -133,32 +182,84 @@ void Server::setUsePAMAuthentication(bool usePAM)
     d->usePamAuthentication = usePAM;
 }
 
-std::filesystem::path Server::tlsCertificate() const
+bool Server::autogenerateCertificate() const
 {
-    return d->tlsCertificate;
+    return d->autogenerateCertificate;
 }
 
-void Server::setTlsCertificate(const std::filesystem::path &newTlsCertificate)
+void Server::setAutogenerateCertificate(const bool autogenerateCertificate)
 {
-    if (newTlsCertificate == d->tlsCertificate) {
+    if (autogenerateCertificate == d->autogenerateCertificate) {
         return;
     }
 
-    d->tlsCertificate = newTlsCertificate;
+    d->autogenerateCertificate = autogenerateCertificate;
 }
 
-std::filesystem::path Server::tlsCertificateKey() const
+QSslCertificate Server::tlsCertificate() const
 {
-    return d->tlsCertificateKey;
+    return d->tlsCertificate.value;
 }
 
-void Server::setTlsCertificateKey(const std::filesystem::path &newTlsCertificateKey)
+void Server::setTlsCertificate(const std::filesystem::path &tlsCertificatePath)
 {
-    if (newTlsCertificateKey == d->tlsCertificateKey) {
+    qCDebug(KRDP) << "Reading TLS certificate from" << tlsCertificatePath.string();
+
+    d->tlsCertificate = {tlsCertificatePath, QSslCertificate()};
+
+    QFile tlsCertificateFile(tlsCertificatePath);
+    if (!tlsCertificateFile.open(QIODevice::ReadOnly)) {
+        qCWarning(KRDP) << tlsCertificatePath.filename().string() << "could not be opened";
         return;
     }
 
-    d->tlsCertificateKey = newTlsCertificateKey;
+    const QList<QSslCertificate> certificates = QSslCertificate::fromDevice(&tlsCertificateFile, QSsl::Pem);
+    if (certificates.isEmpty() || certificates.first().isNull()) {
+        qCWarning(KRDP) << tlsCertificatePath.filename().string() << "could not be read";
+        return;
+    }
+
+    if (certificates.size() > 1) {
+        qCWarning(KRDP) << tlsCertificatePath.filename().string() << "contains" << certificates.size() << "certificates; only the first will be used";
+    }
+
+    d->tlsCertificate.value = certificates.first();
+}
+
+QSslKey Server::tlsKey() const
+{
+    return d->tlsKey.value;
+}
+
+void Server::setTlsKey(const std::filesystem::path &tlsKeyPath)
+{
+    qCDebug(KRDP) << "Reading TLS key from" << tlsKeyPath.string();
+
+    d->tlsKey = {tlsKeyPath, QSslKey()};
+
+    QFile tlsKeyFile(tlsKeyPath);
+    if (!tlsKeyFile.open(QIODevice::ReadOnly)) {
+        qCWarning(KRDP) << tlsKeyPath.filename().string() << "could not be opened";
+        return;
+    }
+
+    const QByteArray keyData = tlsKeyFile.readAll();
+
+    QSslKey key;
+    for (QSsl::KeyAlgorithm algorithm : {QSsl::Rsa, QSsl::Ec}) {
+        key = QSslKey(keyData, algorithm, QSsl::Pem, QSsl::PrivateKey);
+
+        if (!key.isNull()) {
+            break;
+        }
+    }
+
+    if (key.isNull()) {
+        qCWarning(KRDP) << tlsKeyPath.filename().string() << "could not be read";
+        return;
+    }
+
+    d->tlsKey.value = key;
 }
 
 void Server::incomingConnection(qintptr handle)
@@ -187,6 +288,61 @@ void Server::incomingConnection(qintptr handle)
         Qt::QueuedConnection);
     d->sessions.push_back(std::move(session));
     Q_EMIT newConnectionCreated(sessionPtr);
+}
+
+bool Server::generateCertificate()
+{
+    if (d->tlsKey.path.empty() || d->tlsCertificate.path.empty()) {
+        qCDebug(KRDP) << "Certificate generation failed because the key or certificate path was empty";
+        return false;
+    }
+
+    const TlsHelpers::TlsResult<QSslKey> key = TlsHelpers::generatePrivateKey();
+    if (key.value.isNull()) {
+        qCDebug(KRDP) << "Certificate generation returned a null key";
+        return false;
+    }
+
+    const TlsHelpers::TlsResult<QSslCertificate> certificate =
+        TlsHelpers::generateSelfSignedCertificate(key, QStringLiteral("KRDP Auto-Generated Self-Signed Certificate"), -1, 365 * 5);
+    if (certificate.value.isNull()) {
+        qCDebug(KRDP) << "Certificate generation returned a null certificate";
+        return false;
+    }
+
+    // Ensure parent directories exist
+    std::error_code ec;
+    std::filesystem::create_directories(d->tlsCertificate.path.parent_path(), ec);
+    if (ec) {
+        qCDebug(KRDP) << "The generated key could not be saved because the parent directories could not be created";
+        return false;
+    }
+    std::filesystem::create_directories(d->tlsKey.path.parent_path(), ec);
+    if (ec) {
+        qCDebug(KRDP) << "The generated certificate could not be saved because the parent directories could not be created";
+        return false;
+    }
+
+    // Write out key and certificate
+    std::ofstream keyFile(d->tlsKey.path, std::ios::binary | std::ios::trunc);
+    if (!keyFile) {
+        qCDebug(KRDP) << "The generated key could not be saved because the file could not be opened";
+        return false;
+    }
+    keyFile.write(key.pem.constData(), key.pem.size());
+
+    std::ofstream certificateFile(d->tlsCertificate.path, std::ios::binary | std::ios::trunc);
+    if (!certificateFile) {
+        qCDebug(KRDP) << "The generated certificate could not be saved because the file could not be opened";
+        return false;
+    }
+    certificateFile.write(certificate.pem.constData(), certificate.pem.size());
+
+    // Use the generated key and certificate
+    d->tlsKey.value = key.value;
+    d->tlsCertificate.value = certificate.value;
+
+    return true;
 }
 
 rdp_settings *Server::rdpSettings() const

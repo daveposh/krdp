@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "VideoStream.h"
+#include "DisplayControl.h"
 #include "VideoStreamSurface.h"
 
 #include <algorithm>
@@ -20,11 +21,9 @@
 #include <optional>
 #include <thread>
 
-#include <QDateTime>
 #include <QQueue>
 #include <QSet>
 
-#include <freerdp/codec/progressive.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/peer.h>
 #include <freerdp/update.h>
@@ -41,17 +40,14 @@ namespace KRdp
 
 namespace clk = std::chrono;
 
-constexpr qsizetype MaximumInFlightFrames = 6; // in-flight window floor (prevents client decode-ACK pipeline stalls at 4K/120Hz)
+constexpr qsizetype MaximumInFlightFrames = 6; // in-flight window floor
 constexpr double InFlightGain = 1.0; // window spans this many round trips of frames
 constexpr double LatencyBudgetSec = 1.0; // never buffer more than this many seconds of video
 constexpr double MinimumWindowFrameRate = 5.0; // floor for producer-rate window sizing (avoids stop-and-wait)
 constexpr double ProducerFpsEwmaAlpha = 0.25; // smoothing for the producer-rate estimate
 constexpr double RttEwmaAlpha = 0.125; // second-stage smoothing of the (already windowed) averageRTT
-constexpr double MinimumValidRttMs = 0.1; // accept sub-5ms direct USB/LAN RTT samples
+constexpr double MinimumValidRttMs = 0.1; // accept direct USB/LAN RTT samples
 constexpr double MaximumValidRttMs = 60000.0; // ignore garbage RTT samples
-
-constexpr qsizetype HighQueueCount = 3; // Level of frames in the pending-send queue that pauses frames pre-encoder
-constexpr qsizetype LowQueueCount = 1; // Level of frames in the pending-send queue that resumes the encoder
 
 constexpr uint32_t ProgressiveCodecContextId = 1;
 
@@ -149,6 +145,7 @@ public:
     using ProgressiveContextPtr = std::unique_ptr<PROGRESSIVE_CONTEXT, decltype(&progressive_context_free)>;
 
     RdpConnection *session;
+    DisplayControl *displayControl;
     std::optional<EncodingMode> activeEncodingMode;
     std::unique_ptr<VideoStreamSurface> surface;
 
@@ -164,9 +161,8 @@ public:
     bool channelOpen = false;
 
     std::jthread frameSubmissionThread;
-    std::mutex frameQueueMutex;
+    std::mutex frameWakeMutex;
     std::condition_variable_any frameQueueCondition;
-    QQueue<VideoFrame> frameQueue;
     QSet<uint32_t> pendingFrames;
     bool frameAcknowledgementSuspended = false;
     std::mutex pendingFramesMutex;
@@ -208,51 +204,20 @@ bool VideoStream::h264Disabled()
     return h264Disabled;
 }
 
-static RECTANGLE_16 toRectangle16(const QRect &rect)
-{
-    RECTANGLE_16 result = {};
-    result.left = rect.left();
-    result.top = rect.top();
-    result.right = rect.right() + 1;
-    result.bottom = rect.bottom() + 1;
-    return result;
-}
-
-static std::optional<REGION16> toRegion16(const QRegion &region, const QRect &frameRect)
-{
-    REGION16 invalidRegion = {};
-    region16_init(&invalidRegion);
-
-    const QRegion clipped = region.isEmpty() ? QRegion(frameRect) : region.intersected(frameRect);
-    for (const QRect &rect : clipped) {
-        if (!rect.isValid()) {
-            continue;
-        }
-
-        const RECTANGLE_16 rectangle = toRectangle16(rect);
-        if (!region16_union_rect(&invalidRegion, &invalidRegion, &rectangle)) {
-            region16_uninit(&invalidRegion);
-            return std::nullopt;
-        }
-    }
-
-    if (region16_is_empty(&invalidRegion)) {
-        const RECTANGLE_16 fullFrame = toRectangle16(frameRect);
-        if (!region16_union_rect(&invalidRegion, &invalidRegion, &fullFrame)) {
-            region16_uninit(&invalidRegion);
-            return std::nullopt;
-        }
-    }
-
-    return invalidRegion;
-}
-
-VideoStream::VideoStream(RdpConnection *session)
+VideoStream::VideoStream(RdpConnection *session, DisplayControl *displayControl)
     : QObject(nullptr)
     , d(std::make_unique<Private>())
 {
     d->session = session;
+    d->displayControl = displayControl;
     d->surface = std::make_unique<VideoStreamSurface>(this);
+
+    connect(d->displayControl, &DisplayControl::displayLayoutChanged, this, [this]() {
+        const auto displays = d->displayControl->display();
+        if (!displays.isEmpty()) {
+            setRequestedSize(displays.constFirst().size);
+        }
+    });
 }
 
 void VideoStream::setActiveEncodingMode(EncodingMode mode)
@@ -261,10 +226,6 @@ void VideoStream::setActiveEncodingMode(EncodingMode mode)
         return;
     }
 
-    {
-        std::lock_guard lock(d->frameQueueMutex);
-        d->frameQueue.clear();
-    }
     d->surface->setActiveEncodingMode(mode, d->quality, d->requestedFrameRate.load());
     d->activeEncodingMode = mode;
 }
@@ -276,12 +237,27 @@ void VideoStream::setSize(const QSize &newSize)
     }
 
     d->surface->size = newSize;
+    d->surface->pendingReset = true;
     Q_EMIT sizeChanged(newSize);
 }
 
 bool VideoStream::streamingEnabled() const
 {
     return d->streamingEnabled;
+}
+
+bool VideoStream::acceptsFrames() const
+{
+    return d->session->state() == RdpConnection::State::Streaming && d->enabled;
+}
+
+void VideoStream::frameProduced()
+{
+    {
+        std::lock_guard lock(d->frameWakeMutex);
+        d->producedFrames.fetch_add(1, std::memory_order_relaxed);
+    }
+    d->frameQueueCondition.notify_one();
 }
 
 void VideoStream::failVideoInitialization()
@@ -343,23 +319,19 @@ bool VideoStream::initialize()
 
     d->frameSubmissionThread = std::jthread([this](std::stop_token token) {
         while (!token.stop_requested()) {
-            VideoFrame nextFrame;
             {
-                std::unique_lock lock(d->frameQueueMutex);
+                std::unique_lock lock(d->frameWakeMutex);
                 d->frameQueueCondition.wait_for(lock, token, std::chrono::milliseconds(16), [this]() {
-                    return !d->frameQueue.isEmpty() && d->gfxContext && d->capsConfirmed && hasInFlightCapacity();
+                    return d->gfxContext && d->capsConfirmed && hasInFlightCapacity() && d->surface->hasNextFrame();
                 });
                 if (token.stop_requested()) {
                     break;
                 }
-                if (!d->frameQueue.isEmpty() && d->gfxContext && d->capsConfirmed && hasInFlightCapacity()) {
-                    nextFrame = d->frameQueue.takeFirst();
+                if (!d->gfxContext || !d->capsConfirmed || !hasInFlightCapacity() || !d->surface->hasNextFrame()) {
+                    continue;
                 }
             }
-            if (nextFrame.size.isEmpty()) {
-                continue;
-            }
-            sendFrame(nextFrame);
+            sendNextFrame();
         }
     });
 
@@ -386,10 +358,6 @@ void VideoStream::close()
         d->pendingFrames.clear();
         d->frameAcknowledgementSuspended = false;
     }
-    {
-        std::lock_guard lock(d->frameQueueMutex);
-        d->frameQueue.clear();
-    }
 
     destroySurface();
 
@@ -404,35 +372,6 @@ void VideoStream::close()
     d->initialized = false;
 
     Q_EMIT closed();
-}
-
-void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
-{
-    if (d->session->state() != RdpConnection::State::Streaming || !d->enabled) {
-        return;
-    }
-    d->producedFrames.fetch_add(1, std::memory_order_relaxed);
-
-    if (d->activeEncodingMode == EncodingMode::H264) {
-        std::lock_guard lock(d->frameQueueMutex);
-        if (frame.isKeyFrame) {
-            d->frameQueue.clear();
-        }
-        d->frameQueue.append(frame);
-    } else if (d->activeEncodingMode == EncodingMode::Progressive) {
-        std::lock_guard lock(d->frameQueueMutex);
-        // for the raster path we only need to keep the latest frame, but accumulate damage
-        QRegion lastDamage;
-        if (!d->frameQueue.isEmpty()) {
-            lastDamage = d->frameQueue.last().damage;
-            d->frameQueue.clear();
-        }
-        VideoFrame nextFrame = frame;
-        nextFrame.damage += lastDamage;
-        d->frameQueue.append(std::move(nextFrame));
-    }
-    d->frameQueueCondition.notify_one();
-    updateBackpressure();
 }
 
 void VideoStream::reset()
@@ -527,9 +466,6 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
         d->capsConfirmed = false;
         d->surface->pendingReset = true;
         destroySurface();
-        std::lock_guard lock(d->pendingFramesMutex);
-        d->pendingFrames.clear();
-        d->frameAcknowledgementSuspended = false;
     }
 
     auto capsSets = capsAdvertise->capsSets;
@@ -626,7 +562,6 @@ uint32_t VideoStream::onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *fra
 
     {
         std::lock_guard lock(d->pendingFramesMutex);
-
         d->frameAcknowledgementSuspended = frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT;
         if (d->frameAcknowledgementSuspended) {
             d->pendingFrames.clear();
@@ -639,8 +574,8 @@ uint32_t VideoStream::onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *fra
             d->pendingFrames.erase(itr);
         }
     }
-
     d->frameQueueCondition.notify_one();
+
     return CHANNEL_RC_OK;
 }
 
@@ -674,6 +609,12 @@ bool VideoStream::openChannel()
 
 void VideoStream::destroySurface()
 {
+    {
+        std::lock_guard lock(d->pendingFramesMutex);
+        d->pendingFrames.clear();
+        d->frameAcknowledgementSuspended = false;
+    }
+
     auto &surface = d->surface->surface;
     if (surface.id == 0) {
         return;
@@ -725,10 +666,11 @@ void VideoStream::performReset(QSize newSize)
     resetGraphicsPdu.monitorCount = 1;
 
     MONITOR_DEF monitor = {};
+    // TS_MONITOR_DEF uses inclusive right and bottom coordinates (MS-RDPBCGR 2.2.1.3.6.1).
     monitor.left = 0;
-    monitor.right = newSize.width();
+    monitor.right = newSize.width() - 1;
     monitor.top = 0;
-    monitor.bottom = newSize.height();
+    monitor.bottom = newSize.height() - 1;
     monitor.flags = MONITOR_PRIMARY;
     resetGraphicsPdu.monitorDefArray = &monitor;
     UINT status = d->gfxContext->ResetGraphics(d->gfxContext.get(), &resetGraphicsPdu);
@@ -903,10 +845,14 @@ bool VideoStream::hasInFlightCapacity() const
     return d->pendingFrames.size() < d->maxInFlight.load();
 }
 
-void VideoStream::sendFrame(const VideoFrame &frame)
+void VideoStream::sendNextFrame()
 {
     auto peer = d->session->rdpPeer();
     if (peer->IsWriteBlocked && peer->IsWriteBlocked(peer)) {
+        return;
+    }
+
+    if (!d->activeEncodingMode) {
         return;
     }
 
@@ -914,206 +860,36 @@ void VideoStream::sendFrame(const VideoFrame &frame)
         return;
     }
 
-    if (d->surface->pendingReset) {
-        d->surface->pendingReset = false;
-        performReset(frame.size);
-    }
-    if (d->surface->surface.size != frame.size) {
-        performReset(frame.size);
+    const VideoFrame frame = d->surface->takeNextFrame();
+    if (frame.size.isEmpty()) {
+        return;
     }
 
+    if (d->surface->pendingReset || d->surface->surface.size != frame.size) {
+        performReset(frame.size);
+        // Keep retrying a failed reset. In particular, do not lose a pending reset
+        // when the size is unavailable or surface creation fails.
+        d->surface->pendingReset = d->surface->surface.size != frame.size;
+    }
+
+    const auto frameId = d->frameId++;
+    {
+        std::lock_guard lock(d->pendingFramesMutex);
+        if (!d->frameAcknowledgementSuspended) {
+            d->pendingFrames.insert(frameId);
+        }
+    }
+
+    bool submitted = false;
     if (d->activeEncodingMode == EncodingMode::H264) {
-        sendFrameH264(frame);
-    } else if (d->activeEncodingMode == EncodingMode::Progressive) {
-        sendFrameProgressive(frame);
+        submitted = d->surface->sendFrameH264(d->gfxContext.get(), frameId, frame);
+    } else {
+        submitted = d->surface->sendFrameProgressive(d->gfxContext.get(), d->progressive.get(), frameId, frame);
     }
 
-    QMetaObject::invokeMethod(this, &VideoStream::updateBackpressure, Qt::QueuedConnection);
-}
-
-void VideoStream::sendFrameH264(const VideoFrame &frame)
-{
-    if (frame.data.isEmpty()) {
-        return;
-    }
-
-    if (d->surface->surface.id == 0) {
-        qCWarning(KRDP) << "No graphics surface available for H264 frame submission";
-        return;
-    }
-
-    auto frameId = d->frameId++;
-
-    {
+    if (!submitted) {
         std::lock_guard lock(d->pendingFramesMutex);
-        if (!d->frameAcknowledgementSuspended) {
-            d->pendingFrames.insert(frameId);
-        }
-    }
-
-    RDPGFX_START_FRAME_PDU startFramePdu;
-    RDPGFX_END_FRAME_PDU endFramePdu;
-
-    auto now = QDateTime::currentDateTimeUtc().time();
-    startFramePdu.timestamp = now.hour() << 22 | now.minute() << 16 | now.second() << 10 | now.msec();
-
-    startFramePdu.frameId = frameId;
-    endFramePdu.frameId = frameId;
-
-    RDPGFX_SURFACE_COMMAND surfaceCommand;
-    surfaceCommand.surfaceId = d->surface->surface.id;
-    surfaceCommand.codecId = RDPGFX_CODECID_AVC420;
-    surfaceCommand.contextId = 0;
-    surfaceCommand.format = PIXEL_FORMAT_BGRX32;
-    surfaceCommand.left = 0;
-    surfaceCommand.top = 0;
-    surfaceCommand.right = frame.size.width();
-    surfaceCommand.bottom = frame.size.height();
-    surfaceCommand.width = frame.size.width();
-    surfaceCommand.height = frame.size.height();
-    surfaceCommand.length = 0;
-    surfaceCommand.data = nullptr;
-
-    RDPGFX_AVC420_BITMAP_STREAM avcStream;
-    surfaceCommand.extra = &avcStream;
-
-    avcStream.data = (BYTE *)frame.data.data();
-    avcStream.length = frame.data.length();
-
-    avcStream.meta.numRegionRects = 1;
-    auto rects = std::make_unique<RECTANGLE_16[]>(1);
-    rects[0].left = 0;
-    rects[0].top = 0;
-    rects[0].right = frame.size.width();
-    rects[0].bottom = frame.size.height();
-    avcStream.meta.regionRects = rects.get();
-    auto qualities = std::make_unique<RDPGFX_H264_QUANT_QUALITY[]>(1);
-    avcStream.meta.quantQualityVals = qualities.get();
-    qualities[0].qp = 22;
-    qualities[0].p = 0;
-    qualities[0].qualityVal = 100;
-
-    const UINT startStatus = d->gfxContext->StartFrame(d->gfxContext.get(), &startFramePdu);
-    if (startStatus != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "StartFrame failed" << startStatus << "frameId" << frameId;
-        return;
-    }
-
-    const UINT commandStatus = d->gfxContext->SurfaceCommand(d->gfxContext.get(), &surfaceCommand);
-    if (commandStatus != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "SurfaceCommand failed" << commandStatus << "frameId" << frameId << "surface" << d->surface->surface.id << "encodedBytes"
-                        << frame.data.size();
-    }
-
-    const UINT endStatus = d->gfxContext->EndFrame(d->gfxContext.get(), &endFramePdu);
-    if (endStatus != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "EndFrame failed" << endStatus << "frameId" << frameId;
-    }
-}
-
-void VideoStream::sendFrameProgressive(const VideoFrame &frame)
-{
-    if (frame.image.isNull()) {
-        return;
-    }
-
-    if (d->surface->surface.id == 0) {
-        qCWarning(KRDP) << "No graphics surface available for progressive frame submission";
-        return;
-    }
-
-    QImage image = frame.image.convertToFormat(QImage::Format_RGB32);
-    const QRect frameRect(QPoint(0, 0), image.size());
-    auto invalidRegion = toRegion16(frame.damage, frameRect);
-    if (!invalidRegion) {
-        qCWarning(KRDP) << "Failed to build invalid region for progressive frame";
-        return;
-    }
-
-    BYTE *encodedData = nullptr;
-    UINT32 encodedSize = 0;
-    const UINT32 rectCount = region16_n_rects(&*invalidRegion);
-    const int compressionStatus = progressive_compress(d->progressive.get(),
-                                                       image.constBits(),
-                                                       image.sizeInBytes(),
-                                                       PIXEL_FORMAT_BGRX32,
-                                                       image.width(),
-                                                       image.height(),
-                                                       image.bytesPerLine(),
-                                                       &*invalidRegion,
-                                                       &encodedData,
-                                                       &encodedSize);
-    if (compressionStatus < 0 || !encodedData || encodedSize == 0) {
-        region16_uninit(&*invalidRegion);
-        qCWarning(KRDP) << "Failed to compress progressive frame"
-                        << "status" << compressionStatus << "rects" << rectCount << "size" << frame.size;
-        return;
-    }
-
-    auto frameId = d->frameId++;
-
-    {
-        std::lock_guard lock(d->pendingFramesMutex);
-        if (!d->frameAcknowledgementSuspended) {
-            d->pendingFrames.insert(frameId);
-        }
-    }
-
-    RDPGFX_START_FRAME_PDU startFramePdu;
-    RDPGFX_END_FRAME_PDU endFramePdu;
-
-    auto now = QDateTime::currentDateTimeUtc().time();
-    startFramePdu.timestamp = now.hour() << 22 | now.minute() << 16 | now.second() << 10 | now.msec();
-
-    startFramePdu.frameId = frameId;
-    endFramePdu.frameId = frameId;
-
-    const RECTANGLE_16 *extents = region16_extents(&*invalidRegion);
-
-    RDPGFX_SURFACE_COMMAND surfaceCommand;
-    surfaceCommand.surfaceId = d->surface->surface.id;
-    surfaceCommand.codecId = RDPGFX_CODECID_CAPROGRESSIVE;
-    surfaceCommand.contextId = d->surface->surface.codecContextId;
-    surfaceCommand.format = PIXEL_FORMAT_BGRX32;
-    surfaceCommand.left = extents->left;
-    surfaceCommand.top = extents->top;
-    surfaceCommand.right = extents->right;
-    surfaceCommand.bottom = extents->bottom;
-    surfaceCommand.width = frame.size.width();
-    surfaceCommand.height = frame.size.height();
-    surfaceCommand.length = encodedSize;
-    surfaceCommand.data = encodedData;
-    surfaceCommand.extra = nullptr;
-
-    const UINT status = d->gfxContext->SurfaceFrameCommand(d->gfxContext.get(), &surfaceCommand, &startFramePdu, &endFramePdu);
-    if (status != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "SurfaceFrameCommand failed" << status << "frameId" << frameId << "surface" << d->surface->surface.id << "encodedBytes"
-                        << encodedSize << "damageRects" << rectCount;
-    }
-
-    region16_uninit(&*invalidRegion);
-}
-
-void VideoStream::updateBackpressure()
-{
-    if (!d->surface->encodedStream) {
-        return;
-    }
-
-    qsizetype pendingSendQueueCount = 0;
-    {
-        std::lock_guard lock(d->frameQueueMutex);
-        pendingSendQueueCount = d->frameQueue.count();
-    }
-
-    const bool encodingPaused = d->surface->encodedStream->encoderPaused();
-
-    if (!encodingPaused && pendingSendQueueCount > HighQueueCount) {
-        qCDebug(KRDP) << "Encoder backpressure activated" << pendingSendQueueCount;
-        d->surface->encodedStream->setEncoderPaused(true);
-    } else if (encodingPaused && pendingSendQueueCount < LowQueueCount) {
-        qCDebug(KRDP) << "Encoder backpressure released" << pendingSendQueueCount;
-        d->surface->encodedStream->setEncoderPaused(false);
+        d->pendingFrames.remove(frameId);
     }
 }
 }
